@@ -358,6 +358,20 @@ async def scheduler_loop(app):
         except Exception as exc: print(f"[LOOP] unexpected: {exc}")
         await asyncio.sleep(LOOP_TICK_SECONDS)
 
+async def start_scheduler(application):
+    application.bot_data["scheduler_task"] = asyncio.create_task(
+        scheduler_loop(application), name="quran-scheduler"
+    )
+
+async def stop_scheduler(application):
+    task = application.bot_data.pop("scheduler_task", None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
 def main():
     if not BOT_TOKEN: print("[CONFIG] BOT_TOKEN missing"); sys.exit(1)
     app=Application.builder().token(BOT_TOKEN).build()
@@ -368,8 +382,8 @@ def main():
     for cmd in ("list","setinterval","enable","disable","removechannel","testpost","setinterval_all","enable_all","disable_all"):
         app.add_handler(CommandHandler(cmd,legacy_notice))
     app.add_handler(ChatMemberHandler(on_bot_membership,ChatMemberHandler.MY_CHAT_MEMBER))
-    async def post_init(application): application.create_task(scheduler_loop(application))
-    app.post_init=post_init
+    app.post_init=start_scheduler
+    app.post_shutdown=stop_scheduler
     print("[RUN] polling multi-admin button mode…")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(allowed_updates=Update.ALL_TYPES)
