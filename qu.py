@@ -31,6 +31,9 @@ def db_connect():
         chat_id TEXT PRIMARY KEY, interval_minutes INTEGER NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1, last_post_ts INTEGER NOT NULL DEFAULT 0,
         owner_id INTEGER NOT NULL DEFAULT 0)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
+        user_id INTEGER PRIMARY KEY, interval_minutes INTEGER NOT NULL DEFAULT 30,
+        enabled INTEGER NOT NULL DEFAULT 1, last_post_ts INTEGER NOT NULL DEFAULT 0)""")
     cols = {r[1] for r in con.execute("PRAGMA table_info(channels)")}
     if "owner_id" not in cols:
         con.execute("ALTER TABLE channels ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0")
@@ -88,9 +91,7 @@ quran=QuranProvider()
 def uid(update): return update.effective_user.id if update.effective_user else 0
 
 async def private_only(update):
-    if update.effective_chat and update.effective_chat.type==ChatType.PRIVATE: return True
-    if update.effective_message: await update.effective_message.reply_text("ℹ️ افتح المحادثة الخاصة مع البوت لإدارة القنوات.")
-    return False
+    return bool(update.effective_chat and update.effective_chat.type==ChatType.PRIVATE)
 
 async def is_admin(bot, chat_id, user_id):
     try:
@@ -101,8 +102,11 @@ async def is_admin(bot, chat_id, user_id):
 
 async def bot_can_post(bot, chat_id):
     try:
+        chat=await bot.get_chat(int(chat_id))
         m=await bot.get_chat_member(chat_id=int(chat_id),user_id=bot.id)
-        return m.status==ChatMemberStatus.OWNER or (m.status==ChatMemberStatus.ADMINISTRATOR and bool(getattr(m,"can_post_messages",False)))
+        if chat.type==ChatType.CHANNEL:
+            return m.status==ChatMemberStatus.OWNER or (m.status==ChatMemberStatus.ADMINISTRATOR and bool(getattr(m,"can_post_messages",False)))
+        return m.status in (ChatMemberStatus.OWNER,ChatMemberStatus.ADMINISTRATOR) and bool(getattr(m,"can_send_messages",True))
     except Exception as exc:
         print(f"[BOT_ACCESS] chat={chat_id}: {exc}"); return False
 
@@ -111,16 +115,17 @@ async def authorized(update, context, chat_id):
 
 def home_kb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📚 قنواتي",callback_data="home:channels"),InlineKeyboardButton("➕ إضافة قناة",callback_data="home:add")],
-        [InlineKeyboardButton("⚙️ إعدادات النشر",callback_data="home:settings"),InlineKeyboardButton("ℹ️ المساعدة",callback_data="home:help")]
+        [InlineKeyboardButton("📚 وجهاتي",callback_data="home:channels"),InlineKeyboardButton("➕ إضافة وجهة",callback_data="home:add")],
+        [InlineKeyboardButton("⚙️ إعدادات النشر",callback_data="home:settings"),InlineKeyboardButton("ℹ️ المساعدة",callback_data="home:help")],
+        [InlineKeyboardButton("🤍 استقبال الآيات في الخاص",callback_data="personal:home")]
     ])
 
 def channel_kb(row):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("⏱ تغيير الفاصل",callback_data=f"interval:{row.chat_id}"),InlineKeyboardButton("⏯ تفعيل/إيقاف",callback_data=f"toggle:{row.chat_id}")],
         [InlineKeyboardButton("🧪 آية تجريبية",callback_data=f"test:{row.chat_id}")],
-        [InlineKeyboardButton("🗑 إزالة القناة",callback_data=f"remove:{row.chat_id}")],
-        [InlineKeyboardButton("⬅️ القنوات",callback_data="home:channels"),InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]
+        [InlineKeyboardButton("🗑 إزالة الوجهة",callback_data=f"remove:{row.chat_id}")],
+        [InlineKeyboardButton("⬅️ وجهاتي",callback_data="home:channels"),InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]
     ])
 
 def fmt_minutes(m):
@@ -130,7 +135,7 @@ def fmt_minutes(m):
     return f"{m} دقيقة"
 
 async def show_home(update, edit=False):
-    msg="🌙 مرحباً بك في آيات 🤍\n\nنشر آيات من القرآن الكريم في قنواتك تلقائياً.\nاختر من القائمة:"
+    msg="🌙 مرحباً بك في آيات 🤍\n\nنشر آيات القرآن تلقائياً في القنوات والمجموعات، أو استقبالها في محادثتك الخاصة.\nاختر من القائمة:"
     if edit: await update.callback_query.edit_message_text(msg,reply_markup=home_kb())
     else: await update.effective_message.reply_text(msg,reply_markup=home_kb())
 
@@ -144,8 +149,8 @@ async def visible_channels(bot,user_id):
 async def show_channels(query,context):
     rows=await visible_channels(context.bot,query.from_user.id)
     if not rows:
-        return await query.edit_message_text("📭 لا توجد قنوات مسجلة تستطيع إدارتها.\n\nأضف البوت إلى قناتك كمشرف مع صلاحية النشر، ثم ارجع إلى هنا.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ إضافة قناة",callback_data="home:add")],[InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]]))
+        return await query.edit_message_text("📭 لا توجد وجهات مسجلة تستطيع إدارتها.\n\nأضف البوت إلى قناة أو مجموعة كمشرف مع صلاحية الإرسال، ثم ارجع إلى هنا.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ إضافة وجهة",callback_data="home:add")],[InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]]))
     kb=[]
     for r in rows:
         state="🟢" if r.enabled else "⏸"
@@ -153,10 +158,10 @@ async def show_channels(query,context):
         except Exception: title=r.chat_id
         kb.append([InlineKeyboardButton(f"{state} {title} · كل {fmt_minutes(r.interval_minutes)}",callback_data=f"channel:{r.chat_id}")])
     kb.append([InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")])
-    await query.edit_message_text("📚 القنوات التي تملك صلاحية إدارتها:\nاختر قناة:",reply_markup=InlineKeyboardMarkup(kb))
+    await query.edit_message_text("📚 وجهات النشر التي تستطيع إدارتها:\nاختر وجهة:",reply_markup=InlineKeyboardMarkup(kb))
 
 async def on_start(update,context):
-    if await private_only(update): await show_home(update)
+    if update.effective_chat and update.effective_chat.type==ChatType.PRIVATE: await show_home(update)
 
 async def on_button(update,context):
     q=update.callback_query
@@ -167,20 +172,56 @@ async def on_button(update,context):
     if data=="home:channels": return await show_channels(q,context)
     if data=="home:add":
         return await q.edit_message_text(
-            "➕ إضافة قناة\n\n1. أضف البوت إلى القناة كمشرف.\n2. امنحه صلاحية نشر الرسائل.\n3. سيسجل البوت القناة تلقائياً.\n\nللقناة العامة يمكنك استخدام:\n/addchannel @username 30\n\nكل مشرف حالي في القناة يستطيع إدارتها.",
+            "➕ ربط وجهة نشر\n\n• أضف البوت إلى القناة أو المجموعة كمشرف مع صلاحية إرسال الرسائل.\n• سيُسجّل البوت الوجهة تلقائياً عند منحه الصلاحية.\n• الإدارة والإعدادات تتم من الخاص عبر «وجهاتي».\n\nللقنوات العامة يمكنك أيضاً استخدام:\n/addchannel @username 30",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ رجوع",callback_data="home:main")]]))
     if data=="home:help":
-        return await q.edit_message_text("ℹ️ طريقة الاستخدام\n\n• أضف البوت مشرفاً مع صلاحية النشر.\n• افتح قنواتي واختر القناة.\n• غيّر الفاصل أو أوقف النشر أو أرسل آية تجريبية.\n• جميع المشرفين الحاليين يستطيعون الإدارة.\n\nالفاصل من دقيقة إلى 7 أيام.",
+        return await q.edit_message_text("ℹ️ طريقة الاستخدام\n\n• أضف البوت مشرفاً إلى قناة أو مجموعة مع صلاحية الإرسال.\n• ستُربط تلقائياً، ثم أدرها من «قنواتي» في الخاص.\n• جميع المشرفين الحاليين يستطيعون إدارة وجهة النشر.\n• يمكنك أيضاً تفعيل استقبال الآيات في الخاص.\n\nالفاصل من دقيقة إلى 7 أيام.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]]))
     if data=="home:settings":
-        return await q.edit_message_text("⚙️ إعدادات النشر العامة\nتُطبّق على كل القنوات التي تستطيع إدارتها.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("▶️ تفعيل قنواتي",callback_data="all:enable")],[InlineKeyboardButton("⏸ إيقاف قنواتي",callback_data="all:disable")],[InlineKeyboardButton("⬅️ رجوع",callback_data="home:main")]]))
+        return await q.edit_message_text("⚙️ إعدادات وجهات النشر\nتُطبّق على كل وجهات النشر التي تستطيع إدارتها.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("▶️ تفعيل وجهاتي",callback_data="all:enable")],[InlineKeyboardButton("⏸ إيقاف وجهاتي",callback_data="all:disable")],[InlineKeyboardButton("⬅️ رجوع",callback_data="home:main")]]))
+    if data=="personal:home":
+        con=db_connect()
+        row=con.execute("SELECT interval_minutes,enabled FROM subscriptions WHERE user_id=?",(q.from_user.id,)).fetchone()
+        if row:
+            status="🟢 الاستقبال مفعّل" if row[1] else "⏸ الاستقبال متوقف"
+            msg=f"🤍 استقبال الآيات في الخاص\n\n{status}\n⏱ الفاصل: {fmt_minutes(row[0])}"
+            kb=[[InlineKeyboardButton("⏱ تغيير الفاصل",callback_data="personal:interval")],
+                [InlineKeyboardButton("⏸ إيقاف الاستقبال" if row[1] else "▶️ تشغيل الاستقبال",callback_data="personal:toggle")],
+                [InlineKeyboardButton("⬅️ الرئيسية",callback_data="home:main")]]
+        else:
+            msg="🤍 استقبال الآيات في الخاص\n\nفعّل الاشتراك لتصلك آية قرآنية تلقائياً في هذه المحادثة."
+            kb=[[InlineKeyboardButton("▶️ ابدأ استقبال الآيات",callback_data="personal:start")],
+                [InlineKeyboardButton("⬅️ الرئيسية",callback_data="home:main")]]
+        return await q.edit_message_text(msg,reply_markup=InlineKeyboardMarkup(kb))
+    if data=="personal:start":
+        con=db_connect()
+        con.execute("INSERT INTO subscriptions(user_id,interval_minutes,enabled,last_post_ts) VALUES(?,?,1,0) ON CONFLICT(user_id) DO UPDATE SET enabled=1",(q.from_user.id,DEFAULT_INTERVAL))
+        con.commit()
+        return await q.edit_message_text("✅ تم تفعيل استقبال الآيات في الخاص.\nستصلك أول آية في موعد دورة النشر القادمة.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ إعدادات الاستقبال",callback_data="personal:home")]]))
+    if data=="personal:toggle":
+        con=db_connect()
+        row=con.execute("SELECT enabled FROM subscriptions WHERE user_id=?",(q.from_user.id,)).fetchone()
+        if row: con.execute("UPDATE subscriptions SET enabled=? WHERE user_id=?",(0 if row[0] else 1,q.from_user.id)); con.commit()
+        return await q.edit_message_text("تم تحديث حالة استقبال الآيات.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🤍 إعدادات الاستقبال",callback_data="personal:home")]]))
+    if data=="personal:interval":
+        opts=[1,5,15,30,60,180,360,720,1440]
+        kb=[[InlineKeyboardButton(fmt_minutes(m),callback_data=f"personal:iv:{m}")] for m in opts]
+        kb.append([InlineKeyboardButton("⬅️ رجوع",callback_data="personal:home")])
+        return await q.edit_message_text("⏱ اختر الفاصل بين الآيات:",reply_markup=InlineKeyboardMarkup(kb))
+    if data.startswith("personal:iv:"):
+        try: minutes=int(data.rsplit(":",1)[1])
+        except ValueError: return
+        if not 1<=minutes<=10080: return
+        con=db_connect()
+        con.execute("UPDATE subscriptions SET interval_minutes=? WHERE user_id=?",(minutes,q.from_user.id)); con.commit()
+        return await q.edit_message_text(f"✅ تم ضبط الفاصل على {fmt_minutes(minutes)}.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🤍 إعدادات الاستقبال",callback_data="personal:home")]]))
     if data.startswith("all:"):
         rows=await visible_channels(context.bot,q.from_user.id)
         con=db_connect()
         for r in rows:
             if await is_admin(context.bot,r.chat_id,q.from_user.id): db_set_enabled(con,r.chat_id,data.endswith("enable"))
-        return await q.edit_message_text("✅ تم تحديث حالة النشر للقنوات التي تديرها.",
+        return await q.edit_message_text("✅ تم تحديث حالة النشر لوجهاتك.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]]))
     if ":" not in data: return
     action,chat_id=data.split(":",1)
@@ -188,8 +229,8 @@ async def on_button(update,context):
     row=db_get_channel(db_connect(),chat_id)
     if not row: return await q.edit_message_text("لم تعد هذه القناة مسجلة.",reply_markup=home_kb())
     if not await is_admin(context.bot,chat_id,q.from_user.id):
-        return await q.edit_message_text("⛔️ لا تملك صلاحية إدارة القناة حالياً، أو أن البوت لا يملك صلاحية النشر.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 قنواتي",callback_data="home:channels")]]))
+        return await q.edit_message_text("⛔️ لا تملك صلاحية إدارة وجهة النشر حالياً، أو أن البوت لا يملك صلاحية الإرسال.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 وجهاتي",callback_data="home:channels")]]))
     if action=="channel":
         try: title=(await context.bot.get_chat(int(chat_id))).title or chat_id
         except Exception: title=chat_id
@@ -200,7 +241,7 @@ async def on_button(update,context):
         return await q.edit_message_text("✅ تم تحديث حالة النشر.",reply_markup=channel_kb(db_get_channel(db_connect(),chat_id)))
     if action=="interval":
         context.user_data["await_interval_chat"]=chat_id
-        return await q.edit_message_text(f"⏱ أرسل الفاصل الجديد بالدقائق للقناة {chat_id}.\nمثال: 30\nالحد: 1 إلى 10080 دقيقة.",
+        return await q.edit_message_text(f"⏱ أرسل الفاصل الجديد بالدقائق لهذه الوجهة {chat_id}.\nمثال: 30\nالحد: 1 إلى 10080 دقيقة.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء",callback_data=f"channel:{chat_id}")]]))
     if action=="test":
         if not await bot_can_post(context.bot,chat_id):
@@ -212,15 +253,15 @@ async def on_button(update,context):
             return await q.answer("تم إرسال آية تجريبية.",show_alert=True)
         except Exception as exc:
             print(f"[TEST] {chat_id}: {exc}")
-            return await q.answer("تعذر النشر. تحقق من صلاحيات البوت.",show_alert=True)
+            return await q.answer("تعذر الإرسال. تحقق من صلاحيات البوت.",show_alert=True)
     if action=="remove":
-        return await q.edit_message_text("⚠️ إزالة القناة ستوقف النشر فيها لجميع المشرفين. هل تريد المتابعة؟",
+        return await q.edit_message_text("⚠️ إزالة وجهة النشر ستوقف النشر فيها لجميع المشرفين. هل تريد المتابعة؟",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("نعم، إزالة",callback_data=f"remove_yes:{chat_id}")],[InlineKeyboardButton("إلغاء",callback_data=f"channel:{chat_id}")]]))
     if action=="remove_yes":
         db_delete_channel(db_connect(),chat_id)
         context.user_data.pop("await_interval_chat",None)
-        return await q.edit_message_text("🗑 تمت إزالة القناة وإيقاف النشر.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 قنواتي",callback_data="home:channels")]]))
+        return await q.edit_message_text("🗑 تمت إزالة الوجهة وإيقاف النشر.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 وجهاتي",callback_data="home:channels")]]))
 
 async def on_interval_text(update,context):
     if not await private_only(update): return
@@ -235,7 +276,7 @@ async def on_interval_text(update,context):
     db_set_interval(db_connect(),chat_id,minutes)
     context.user_data.pop("await_interval_chat",None)
     await update.message.reply_text(f"✅ تم ضبط الفاصل على {fmt_minutes(minutes)}.",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 قنواتي",callback_data="home:channels")]]))
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 وجهاتي",callback_data="home:channels")]]))
 
 async def cmd_addchannel(update,context):
     if not await private_only(update): return
@@ -250,29 +291,35 @@ async def cmd_addchannel(update,context):
         if not await bot_can_post(context.bot,str(chat.id)): return await update.message.reply_text("أضف البوت مشرفاً مع صلاحية نشر الرسائل أولاً.")
         db_upsert_channel(db_connect(),str(chat.id),uid(update),minutes)
         return await update.message.reply_text(f"✅ تمت إضافة {chat.title}.\n⏱ الفاصل: {fmt_minutes(minutes)}",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 قنواتي",callback_data="home:channels")]]))
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 وجهاتي",callback_data="home:channels")]]))
     except Exception as exc:
         print(f"[ADD] {exc}")
         return await update.message.reply_text("تعذر الوصول للقناة. تأكد من اسمها وأن البوت مشرف فيها.")
 
 async def on_bot_membership(update,context):
     event=update.my_chat_member
-    if not event or event.chat.type!=ChatType.CHANNEL: return
+    if not event or event.chat.type not in (ChatType.CHANNEL,ChatType.GROUP,ChatType.SUPERGROUP): return
     chat,new=event.chat,event.new_chat_member
     actor=event.from_user.id if event.from_user else 0
     if new.status in (ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER):
-        can_post=new.status==ChatMemberStatus.OWNER or bool(getattr(new,"can_post_messages",False))
+        if chat.type==ChatType.CHANNEL:
+            can_post=new.status==ChatMemberStatus.OWNER or bool(getattr(new,"can_post_messages",False))
+        else:
+            # Telegram group administrators can send messages by default;
+            # unlike channel admins, they have no can_post_messages flag.
+            can_post=True
         if can_post:
             db_upsert_channel(db_connect(),str(chat.id),actor,DEFAULT_INTERVAL)
             if actor:
-                try: await context.bot.send_message(actor,f"✅ تم ربط قناة {chat.title}.\nيمكنك أنت وجميع المشرفين الحاليين إدارتها من زر قنواتي.",reply_markup=home_kb())
+                try: await context.bot.send_message(actor,f"✅ تم ربط وجهة النشر {chat.title}.\nيمكنك أنت وجميع المشرفين الحاليين إدارتها من زر وجهاتي.",reply_markup=home_kb())
                 except Exception as exc: print(f"[CHANNEL] notification: {exc}")
-            print(f"[CHANNEL] registered {chat.id}; actor={actor}")
+            print(f"[DESTINATION] registered {chat.id} ({chat.type}); actor={actor}")
     elif new.status in (ChatMemberStatus.LEFT,ChatMemberStatus.BANNED):
         con=db_connect(); con.execute("UPDATE channels SET enabled=0 WHERE chat_id=?",(str(chat.id),)); con.commit()
 
 async def legacy_notice(update,context):
-    await update.message.reply_text("لإدارة القنوات استخدم الأزرار في /start.")
+    if update.effective_chat and update.effective_chat.type==ChatType.PRIVATE:
+        await update.message.reply_text("لإدارة وجهات النشر استخدم الأزرار في /start.")
 
 async def scheduler_loop(app):
     print(f"[LOOP] tick={LOOP_TICK_SECONDS}s default={DEFAULT_INTERVAL}m db={DB_PATH}")
@@ -293,6 +340,21 @@ async def scheduler_loop(app):
                     err=str(exc).lower()
                     if any(s in err for s in ("chat not found","bot was kicked","not enough rights")):
                         con.execute("UPDATE channels SET enabled=0 WHERE chat_id=?",(row.chat_id,)); con.commit()
+            subs=con.execute("SELECT user_id,interval_minutes,last_post_ts FROM subscriptions WHERE enabled=1").fetchall()
+            for user_id,minutes,last_ts in subs:
+                if last_ts and now-last_ts<minutes*60: continue
+                msg=quran.random_ayah_text()
+                if not msg: continue
+                try:
+                    await app.bot.send_message(chat_id=int(user_id),text=msg)
+                    con.execute("UPDATE subscriptions SET last_post_ts=? WHERE user_id=?",(int(time.time()),user_id)); con.commit()
+                    print(f"[DM] sent -> {user_id}")
+                    await asyncio.sleep(1)
+                except Exception as exc:
+                    err=str(exc).lower()
+                    print(f"[DM] delivery error for {user_id}: {type(exc).__name__}")
+                    if "blocked" in err or "chat not found" in err:
+                        con.execute("UPDATE subscriptions SET enabled=0 WHERE user_id=?",(user_id,)); con.commit()
         except Exception as exc: print(f"[LOOP] unexpected: {exc}")
         await asyncio.sleep(LOOP_TICK_SECONDS)
 
@@ -302,7 +364,7 @@ def main():
     app.add_handler(CommandHandler("start",on_start))
     app.add_handler(CommandHandler("addchannel",cmd_addchannel))
     app.add_handler(CallbackQueryHandler(on_button))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,on_interval_text))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,on_interval_text))
     for cmd in ("list","setinterval","enable","disable","removechannel","testpost","setinterval_all","enable_all","disable_all"):
         app.add_handler(CommandHandler(cmd,legacy_notice))
     app.add_handler(ChatMemberHandler(on_bot_membership,ChatMemberHandler.MY_CHAT_MEMBER))
