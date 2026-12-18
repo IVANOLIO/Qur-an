@@ -24,37 +24,98 @@ class ChannelConf:
     enabled: bool
     last_post_ts: int
     owner_id: int
+    title: str
+    chat_type: str
+    access_state: str
+    access_reason: str
+    last_admin_sync: int
 
 def db_connect():
     con = sqlite3.connect(DB_PATH)
     con.execute("""CREATE TABLE IF NOT EXISTS channels (
         chat_id TEXT PRIMARY KEY, interval_minutes INTEGER NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1, last_post_ts INTEGER NOT NULL DEFAULT 0,
-        owner_id INTEGER NOT NULL DEFAULT 0)""")
+        owner_id INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '',
+        chat_type TEXT NOT NULL DEFAULT '', access_state TEXT NOT NULL DEFAULT 'active',
+        access_reason TEXT NOT NULL DEFAULT '', last_admin_sync INTEGER NOT NULL DEFAULT 0)""")
     con.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
         user_id INTEGER PRIMARY KEY, interval_minutes INTEGER NOT NULL DEFAULT 30,
         enabled INTEGER NOT NULL DEFAULT 1, last_post_ts INTEGER NOT NULL DEFAULT 0)""")
     cols = {r[1] for r in con.execute("PRAGMA table_info(channels)")}
     if "owner_id" not in cols:
         con.execute("ALTER TABLE channels ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0")
+    migrations = {
+        "title": "ALTER TABLE channels ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+        "chat_type": "ALTER TABLE channels ADD COLUMN chat_type TEXT NOT NULL DEFAULT ''",
+        "access_state": "ALTER TABLE channels ADD COLUMN access_state TEXT NOT NULL DEFAULT 'active'",
+        "access_reason": "ALTER TABLE channels ADD COLUMN access_reason TEXT NOT NULL DEFAULT ''",
+        "last_admin_sync": "ALTER TABLE channels ADD COLUMN last_admin_sync INTEGER NOT NULL DEFAULT 0",
+    }
+    for name, statement in migrations.items():
+        if name not in cols:
+            con.execute(statement)
+    con.execute("""CREATE TABLE IF NOT EXISTS destination_admins (
+        chat_id TEXT NOT NULL, user_id INTEGER NOT NULL, first_name TEXT NOT NULL DEFAULT '',
+        username TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(chat_id,user_id))""")
     if LEGACY_OWNER_ID:
         con.execute("UPDATE channels SET owner_id=? WHERE owner_id=0", (LEGACY_OWNER_ID,))
     con.commit()
     return con
 
-def db_upsert_channel(con, chat_id, actor_id, minutes):
-    con.execute("""INSERT INTO channels(chat_id,interval_minutes,enabled,last_post_ts,owner_id)
-        VALUES(?,?,1,0,?) ON CONFLICT(chat_id) DO UPDATE SET enabled=1""",
-        (str(chat_id), minutes, actor_id))
+def db_upsert_channel(con, chat_id, actor_id, minutes, title="", chat_type=""):
+    con.execute("""INSERT INTO channels(chat_id,interval_minutes,enabled,last_post_ts,owner_id,title,chat_type)
+        VALUES(?,?,1,0,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET
+        title=CASE WHEN excluded.title!='' THEN excluded.title ELSE channels.title END,
+        chat_type=CASE WHEN excluded.chat_type!='' THEN excluded.chat_type ELSE channels.chat_type END""",
+        (str(chat_id), minutes, actor_id, title or str(chat_id), chat_type))
     con.commit()
 
+def _channel_from_row(r):
+    return ChannelConf(r[0],r[1],bool(r[2]),r[3],r[4],r[5],r[6],r[7],r[8],r[9])
+
 def db_get_channel(con, chat_id):
-    r = con.execute("SELECT chat_id,interval_minutes,enabled,last_post_ts,owner_id FROM channels WHERE chat_id=?", (str(chat_id),)).fetchone()
-    return ChannelConf(r[0],r[1],bool(r[2]),r[3],r[4]) if r else None
+    r = con.execute("SELECT chat_id,interval_minutes,enabled,last_post_ts,owner_id,title,chat_type,access_state,access_reason,last_admin_sync FROM channels WHERE chat_id=?", (str(chat_id),)).fetchone()
+    return _channel_from_row(r) if r else None
 
 def db_list_channels(con) -> Iterable[ChannelConf]:
-    for r in con.execute("SELECT chat_id,interval_minutes,enabled,last_post_ts,owner_id FROM channels ORDER BY chat_id").fetchall():
-        yield ChannelConf(r[0],r[1],bool(r[2]),r[3],r[4])
+    for r in con.execute("SELECT chat_id,interval_minutes,enabled,last_post_ts,owner_id,title,chat_type,access_state,access_reason,last_admin_sync FROM channels ORDER BY chat_id").fetchall():
+        yield _channel_from_row(r)
+
+def db_set_access_state(con, chat_id, state, reason=""):
+    row = con.execute("SELECT access_state FROM channels WHERE chat_id=?", (str(chat_id),)).fetchone()
+    if not row: return False
+    changed = (row[0] == "active") != (state == "active")
+    con.execute("UPDATE channels SET access_state=?,access_reason=? WHERE chat_id=?", (state, reason or "", str(chat_id)))
+    con.commit()
+    return changed
+
+def db_is_known_admin(con, chat_id, user_id):
+    if not user_id: return False
+    cached = con.execute("SELECT COUNT(*) FROM destination_admins WHERE chat_id=?", (str(chat_id),)).fetchone()[0]
+    if cached:
+        return con.execute("SELECT 1 FROM destination_admins WHERE chat_id=? AND user_id=?", (str(chat_id), user_id)).fetchone() is not None
+    row = con.execute("SELECT 1 FROM channels WHERE chat_id=? AND owner_id=?", (str(chat_id), user_id)).fetchone()
+    return row is not None
+
+def db_add_destination_admin(con, chat_id, user):
+    con.execute("""INSERT INTO destination_admins(chat_id,user_id,first_name,username,updated_at)
+        VALUES(?,?,?,?,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET
+        first_name=excluded.first_name,username=excluded.username,updated_at=excluded.updated_at""",
+        (str(chat_id), user.id, user.first_name or "", user.username or "", int(time.time())))
+    con.commit()
+
+def db_remove_destination_admin(con, chat_id, user_id):
+    con.execute("DELETE FROM destination_admins WHERE chat_id=? AND user_id=?", (str(chat_id), user_id)); con.commit()
+
+def db_list_destination_admins(con, chat_id):
+    rows = con.execute("SELECT user_id FROM destination_admins WHERE chat_id=?", (str(chat_id),)).fetchall()
+    if rows: return {int(r[0]) for r in rows}
+    owner = con.execute("SELECT owner_id FROM channels WHERE chat_id=?", (str(chat_id),)).fetchone()
+    return {int(owner[0])} if owner and owner[0] else set()
+
+def db_touch_admin_sync(con, chat_id):
+    con.execute("UPDATE channels SET last_admin_sync=? WHERE chat_id=?", (int(time.time()), str(chat_id))); con.commit()
 
 def db_set_enabled(con, chat_id, enabled):
     cur=con.execute("UPDATE channels SET enabled=? WHERE chat_id=?",(int(enabled),str(chat_id))); con.commit(); return cur.rowcount>0
@@ -63,6 +124,7 @@ def db_set_interval(con, chat_id, minutes):
     cur=con.execute("UPDATE channels SET interval_minutes=? WHERE chat_id=?",(minutes,str(chat_id))); con.commit(); return cur.rowcount>0
 
 def db_delete_channel(con, chat_id):
+    con.execute("DELETE FROM destination_admins WHERE chat_id=?", (str(chat_id),))
     cur=con.execute("DELETE FROM channels WHERE chat_id=?",(str(chat_id),)); con.commit(); return cur.rowcount>0
 
 def db_touch_posted(con, chat_id):
@@ -121,12 +183,15 @@ def home_kb():
     ])
 
 def channel_kb(row):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⏱ تغيير الفاصل",callback_data=f"interval:{row.chat_id}"),InlineKeyboardButton("⏯ تفعيل/إيقاف",callback_data=f"toggle:{row.chat_id}")],
-        [InlineKeyboardButton("🧪 آية تجريبية",callback_data=f"test:{row.chat_id}")],
-        [InlineKeyboardButton("🗑 إزالة الوجهة",callback_data=f"remove:{row.chat_id}")],
-        [InlineKeyboardButton("⬅️ وجهاتي",callback_data="home:channels"),InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]
-    ])
+    rows=[]
+    if row.access_state == "active":
+        rows.extend([
+            [InlineKeyboardButton("⏱ تغيير الفاصل",callback_data=f"interval:{row.chat_id}"),InlineKeyboardButton("⏯ تفعيل/إيقاف",callback_data=f"toggle:{row.chat_id}")],
+            [InlineKeyboardButton("🧪 آية تجريبية",callback_data=f"test:{row.chat_id}")],
+        ])
+    rows.extend([[InlineKeyboardButton("🗑 إزالة الوجهة",callback_data=f"remove:{row.chat_id}")],
+                 [InlineKeyboardButton("⬅️ وجهاتي",callback_data="home:channels"),InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]])
+    return InlineKeyboardMarkup(rows)
 
 def fmt_minutes(m):
     if m<60: return f"{m} دقيقة"
@@ -140,10 +205,11 @@ async def show_home(update, edit=False):
     else: await update.effective_message.reply_text(msg,reply_markup=home_kb())
 
 async def visible_channels(bot,user_id):
-    rows=list(db_list_channels(db_connect()))
+    con=db_connect()
+    rows=list(db_list_channels(con))
     result=[]
     for row in rows:
-        if await is_admin(bot,row.chat_id,user_id): result.append(row)
+        if db_is_known_admin(con,row.chat_id,user_id) or await is_admin(bot,row.chat_id,user_id): result.append(row)
     return result
 
 async def show_channels(query,context):
@@ -153,10 +219,14 @@ async def show_channels(query,context):
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ إضافة وجهة",callback_data="home:add")],[InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")]]))
     kb=[]
     for r in rows:
-        state="🟢" if r.enabled else "⏸"
-        try: title=(await context.bot.get_chat(int(r.chat_id))).title or r.chat_id
-        except Exception: title=r.chat_id
-        kb.append([InlineKeyboardButton(f"{state} {title} · كل {fmt_minutes(r.interval_minutes)}",callback_data=f"channel:{r.chat_id}")])
+        if r.access_state != "active": state="⚠️"
+        else: state="🟢" if r.enabled else "⏸"
+        title=r.title or r.chat_id
+        if r.access_state == "active":
+            try: title=(await context.bot.get_chat(int(r.chat_id))).title or title
+            except Exception: pass
+        status=" · الوصول مفقود" if r.access_state != "active" else ""
+        kb.append([InlineKeyboardButton(f"{state} {title} · كل {fmt_minutes(r.interval_minutes)}{status}",callback_data=f"channel:{r.chat_id}")])
     kb.append([InlineKeyboardButton("🏠 الرئيسية",callback_data="home:main")])
     await query.edit_message_text("📚 وجهات النشر التي تستطيع إدارتها:\nاختر وجهة:",reply_markup=InlineKeyboardMarkup(kb))
 
@@ -226,16 +296,29 @@ async def on_button(update,context):
     if ":" not in data: return
     action,chat_id=data.split(":",1)
     if action != "interval": context.user_data.pop("await_interval_chat",None)
-    row=db_get_channel(db_connect(),chat_id)
-    if not row: return await q.edit_message_text("لم تعد هذه القناة مسجلة.",reply_markup=home_kb())
-    if not await is_admin(context.bot,chat_id,q.from_user.id):
-        return await q.edit_message_text("⛔️ لا تملك صلاحية إدارة وجهة النشر حالياً، أو أن البوت لا يملك صلاحية الإرسال.",
+    con=db_connect()
+    row=db_get_channel(con,chat_id)
+    if not row: return await q.edit_message_text("لم تعد هذه الوجهة مسجلة.",reply_markup=home_kb())
+    if not (db_is_known_admin(con,chat_id,q.from_user.id) or await is_admin(context.bot,chat_id,q.from_user.id)):
+        return await q.edit_message_text("⛔️ لا تملك صلاحية إدارة هذه الوجهة.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 وجهاتي",callback_data="home:channels")]]))
     if action=="channel":
-        try: title=(await context.bot.get_chat(int(chat_id))).title or chat_id
-        except Exception: title=chat_id
-        state="🟢 النشر مفعّل" if row.enabled else "⏸ النشر متوقف"
-        return await q.edit_message_text(f"📌 {title}\n\n{state}\n⏱ الفاصل: {fmt_minutes(row.interval_minutes)}",reply_markup=channel_kb(row))
+        title=row.title or chat_id
+        if row.access_state == "active":
+            try: title=(await context.bot.get_chat(int(chat_id))).title or title
+            except Exception: pass
+            state="🟢 النشر مفعّل" if row.enabled else "⏸ النشر متوقف"
+            access="🟢 البوت يملك صلاحية الوصول والنشر"
+        else:
+            state="⚠️ النشر معلّق مؤقتاً"
+            access="⚠️ " + (row.access_reason or "فقد البوت صلاحية الوصول أو الإرسال")
+        msg=f"📌 {title}\n\n{state}\n{access}\n⏱ الفاصل المحفوظ: {fmt_minutes(row.interval_minutes)}"
+        if row.access_state != "active": msg += "\n\nإعدادات الوجهة محفوظة. ستعود للعمل بعد إعادة إضافة البوت ومنحه صلاحية النشر."
+        return await q.edit_message_text(msg,reply_markup=channel_kb(row))
+    if row.access_state != "active" and action not in ("remove","remove_yes"):
+        return await q.answer("الوصول إلى هذه الوجهة غير متاح حالياً. أعد صلاحيات البوت أولاً.",show_alert=True)
+    if not await is_admin(context.bot,chat_id,q.from_user.id) and action not in ("remove","remove_yes"):
+        return await q.answer("تعذر التحقق من صلاحياتك في هذه الوجهة حالياً.",show_alert=True)
     if action=="toggle":
         db_set_enabled(db_connect(),chat_id,not row.enabled)
         return await q.edit_message_text("✅ تم تحديث حالة النشر.",reply_markup=channel_kb(db_get_channel(db_connect(),chat_id)))
@@ -289,33 +372,105 @@ async def cmd_addchannel(update,context):
         if chat.type!=ChatType.CHANNEL: return await update.message.reply_text("هذا المعرّف لا يعود إلى قناة.")
         if not await is_admin(context.bot,str(chat.id),uid(update)): return await update.message.reply_text("يجب أن تكون مشرفاً في القناة.")
         if not await bot_can_post(context.bot,str(chat.id)): return await update.message.reply_text("أضف البوت مشرفاً مع صلاحية نشر الرسائل أولاً.")
-        db_upsert_channel(db_connect(),str(chat.id),uid(update),minutes)
+        con=db_connect()
+        db_upsert_channel(con,str(chat.id),uid(update),minutes,chat.title,chat.type)
+        await refresh_destination_admins(context.bot,str(chat.id))
+        db_set_access_state(con,str(chat.id),"active","")
         return await update.message.reply_text(f"✅ تمت إضافة {chat.title}.\n⏱ الفاصل: {fmt_minutes(minutes)}",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 وجهاتي",callback_data="home:channels")]]))
     except Exception as exc:
         print(f"[ADD] {exc}")
         return await update.message.reply_text("تعذر الوصول للقناة. تأكد من اسمها وأن البوت مشرف فيها.")
 
+async def refresh_destination_admins(bot, chat_id):
+    """Cache human admins while the bot can still inspect the destination."""
+    try:
+        admins=await bot.get_chat_administrators(chat_id=int(chat_id))
+        chat=await bot.get_chat(int(chat_id))
+        con=db_connect()
+        con.execute("UPDATE channels SET title=?,chat_type=? WHERE chat_id=?",
+                    (chat.title or str(chat_id),chat.type,str(chat_id)))
+        con.execute("DELETE FROM destination_admins WHERE chat_id=?",(str(chat_id),))
+        for member in admins:
+            user=member.user
+            if not user.is_bot:
+                db_add_destination_admin(con,chat_id,user)
+        db_touch_admin_sync(con,chat_id)
+        return True
+    except Exception as exc:
+        print(f"[ADMIN_SYNC] {chat_id}: {type(exc).__name__}: {exc}")
+        try: db_touch_admin_sync(db_connect(),chat_id)
+        except Exception: pass
+        return False
+
+async def notify_access_change(bot, chat_id, state, reason=""):
+    con=db_connect()
+    row=db_get_channel(con,chat_id)
+    if not row: return
+    recipients=db_list_destination_admins(con,chat_id)
+    title=row.title or chat_id
+    if state == "active":
+        message=(f"✅ استُعيد الوصول إلى وجهة النشر\n\n{title}\n\n"
+                 "عاد البوت بصلاحية النشر. إعدادات الوجهة محفوظة، ويمكن استئناف النشر وفق حالته السابقة.")
+    else:
+        label="تم إخراج البوت من الوجهة" if state == "removed" else "فقد البوت صلاحية النشر أو الإدارة"
+        message=(f"⚠️ تنبيه بشأن وجهة النشر\n\n{title}\n\n{label}.\n"
+                 f"التفاصيل: {reason or 'تعذر الوصول أو الإرسال'}\n\n"
+                 "تم تعليق النشر مؤقتاً مع الاحتفاظ بالوجهة وإعداداتها. أعد إضافة البوت ومنحه صلاحية النشر لاستعادة الخدمة.")
+    sent=0
+    for user_id in sorted(recipients):
+        try:
+            await bot.send_message(chat_id=user_id,text=message)
+            sent+=1
+        except Exception as exc:
+            print(f"[ACCESS_NOTICE] chat={chat_id} admin={user_id}: {type(exc).__name__}")
+    print(f"[ACCESS_NOTICE] state={state} chat={chat_id} delivered={sent}/{len(recipients)}")
+
 async def on_bot_membership(update,context):
     event=update.my_chat_member
     if not event or event.chat.type not in (ChatType.CHANNEL,ChatType.GROUP,ChatType.SUPERGROUP): return
     chat,new=event.chat,event.new_chat_member
     actor=event.from_user.id if event.from_user else 0
+    con=db_connect()
+    existing=db_get_channel(con,str(chat.id))
+    title=chat.title or str(chat.id)
     if new.status in (ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER):
-        if chat.type==ChatType.CHANNEL:
-            can_post=new.status==ChatMemberStatus.OWNER or bool(getattr(new,"can_post_messages",False))
-        else:
-            # Telegram group administrators can send messages by default;
-            # unlike channel admins, they have no can_post_messages flag.
-            can_post=True
+        can_post=(new.status==ChatMemberStatus.OWNER or chat.type!=ChatType.CHANNEL
+                  or bool(getattr(new,"can_post_messages",False)))
+        db_upsert_channel(con,str(chat.id),actor,DEFAULT_INTERVAL,title,chat.type)
+        await refresh_destination_admins(context.bot,str(chat.id))
         if can_post:
-            db_upsert_channel(db_connect(),str(chat.id),actor,DEFAULT_INTERVAL)
-            if actor:
-                try: await context.bot.send_message(actor,f"✅ تم ربط وجهة النشر {chat.title}.\nيمكنك أنت وجميع المشرفين الحاليين إدارتها من زر وجهاتي.",reply_markup=home_kb())
-                except Exception as exc: print(f"[CHANNEL] notification: {exc}")
-            print(f"[DESTINATION] registered {chat.id} ({chat.type}); actor={actor}")
-    elif new.status in (ChatMemberStatus.LEFT,ChatMemberStatus.BANNED):
-        con=db_connect(); con.execute("UPDATE channels SET enabled=0 WHERE chat_id=?",(str(chat.id),)); con.commit()
+            db_set_access_state(con,str(chat.id),"active","")
+            if existing and existing.access_state != "active":
+                await notify_access_change(context.bot,str(chat.id),"active")
+            elif not existing and actor:
+                try: await context.bot.send_message(actor,f"✅ تم ربط وجهة النشر {title}.\nيمكنك أنت وجميع المشرفين الحاليين إدارتها من زر وجهاتي.",reply_markup=home_kb())
+                except Exception as exc: print(f"[CHANNEL] notification: {type(exc).__name__}")
+        else:
+            changed=db_set_access_state(con,str(chat.id),"no_permission","البوت مشرف لكنه لا يملك صلاحية نشر الرسائل")
+            if changed: await notify_access_change(context.bot,str(chat.id),"no_permission","البوت مشرف لكنه لا يملك صلاحية نشر الرسائل")
+        print(f"[DESTINATION] registered {chat.id} ({chat.type}); actor={actor}; can_post={can_post}")
+        return
+    if not existing: return
+    if new.status in (ChatMemberStatus.LEFT,ChatMemberStatus.BANNED):
+        state="removed"; reason="أُزيل البوت أو حُظر من الوجهة"
+    else:
+        state="no_permission"; reason="تغيّرت رتبة البوت أو سُحبت منه صلاحية الإرسال"
+    changed=db_set_access_state(con,str(chat.id),state,reason)
+    if changed: await notify_access_change(context.bot,str(chat.id),state,reason)
+    print(f"[DESTINATION] access={state} chat={chat.id}; actor={actor}")
+
+async def on_chat_member(update,context):
+    event=update.chat_member
+    if not event or event.chat.type not in (ChatType.CHANNEL,ChatType.GROUP,ChatType.SUPERGROUP): return
+    con=db_connect()
+    if not db_get_channel(con,str(event.chat.id)): return
+    member=event.new_chat_member
+    if member.user.is_bot: return
+    if member.status in (ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER):
+        db_add_destination_admin(con,event.chat.id,member.user)
+    elif event.old_chat_member.status in (ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER):
+        db_remove_destination_admin(con,event.chat.id,member.user.id)
 
 async def legacy_notice(update,context):
     if update.effective_chat and update.effective_chat.type==ChatType.PRIVATE:
@@ -328,7 +483,9 @@ async def scheduler_loop(app):
         try:
             now=int(time.time())
             for row in list(db_list_channels(con)):
-                if not row.enabled or (row.last_post_ts and now-row.last_post_ts<row.interval_minutes*60): continue
+                if row.access_state == "active" and now-row.last_admin_sync >= 21600:
+                    await refresh_destination_admins(app.bot,row.chat_id)
+                if not row.enabled or row.access_state != "active" or (row.last_post_ts and now-row.last_post_ts<row.interval_minutes*60): continue
                 msg=quran.random_ayah_text()
                 if not msg: continue
                 try:
@@ -338,8 +495,15 @@ async def scheduler_loop(app):
                 except Exception as exc:
                     print(f"[POST] error {row.chat_id}: {exc}")
                     err=str(exc).lower()
-                    if any(s in err for s in ("chat not found","bot was kicked","not enough rights")):
-                        con.execute("UPDATE channels SET enabled=0 WHERE chat_id=?",(row.chat_id,)); con.commit()
+                    access_errors=("chat not found","bot was kicked","bot is not a member",
+                                   "bot is not an administrator","need administrator rights",
+                                   "not enough rights","have no rights","can't send messages",
+                                   "cannot send messages","chat_write_forbidden",
+                                   "forbidden: bot was blocked","bot was blocked by the user")
+                    if any(marker in err for marker in access_errors):
+                        reason="تعذر الإرسال: " + str(exc)[:240]
+                        changed=db_set_access_state(con,row.chat_id,"no_permission",reason)
+                        if changed: await notify_access_change(app.bot,row.chat_id,"no_permission",reason)
             subs=con.execute("SELECT user_id,interval_minutes,last_post_ts FROM subscriptions WHERE enabled=1").fetchall()
             for user_id,minutes,last_ts in subs:
                 if last_ts and now-last_ts<minutes*60: continue
@@ -382,6 +546,7 @@ def main():
     for cmd in ("list","setinterval","enable","disable","removechannel","testpost","setinterval_all","enable_all","disable_all"):
         app.add_handler(CommandHandler(cmd,legacy_notice))
     app.add_handler(ChatMemberHandler(on_bot_membership,ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatMemberHandler(on_chat_member,ChatMemberHandler.CHAT_MEMBER))
     app.post_init=start_scheduler
     app.post_shutdown=stop_scheduler
     print("[RUN] polling multi-admin button mode…")
