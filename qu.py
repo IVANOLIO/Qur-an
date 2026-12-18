@@ -16,6 +16,13 @@ DEFAULT_INTERVAL = max(1, int(os.environ.get("DEFAULT_INTERVAL", "30")))
 LOOP_TICK_SECONDS = max(10, int(os.environ.get("LOOP_TICK_SECONDS", "30")))
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 LEGACY_OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
+ACCESS_ERROR_MARKERS = (
+    "chat not found", "bot was kicked", "bot is not a member",
+    "bot is not an administrator", "need administrator rights",
+    "not enough rights", "have no rights", "can't send messages",
+    "cannot send messages", "chat_write_forbidden",
+    "forbidden: bot was blocked", "bot was blocked by the user",
+)
 
 @dataclasses.dataclass
 class ChannelConf:
@@ -401,7 +408,7 @@ async def refresh_destination_admins(bot, chat_id):
         print(f"[ADMIN_SYNC] {chat_id}: {type(exc).__name__}: {exc}")
         try: db_touch_admin_sync(db_connect(),chat_id)
         except Exception: pass
-        return False
+        return str(exc)
 
 async def notify_access_change(bot, chat_id, state, reason=""):
     con=db_connect()
@@ -484,7 +491,12 @@ async def scheduler_loop(app):
             now=int(time.time())
             for row in list(db_list_channels(con)):
                 if row.access_state == "active" and now-row.last_admin_sync >= 21600:
-                    await refresh_destination_admins(app.bot,row.chat_id)
+                    sync_result=await refresh_destination_admins(app.bot,row.chat_id)
+                    if sync_result is not True and any(marker in str(sync_result).lower() for marker in ACCESS_ERROR_MARKERS):
+                        reason="تعذر التحقق من صلاحيات الوجهة: " + str(sync_result)[:240]
+                        changed=db_set_access_state(con,row.chat_id,"no_permission",reason)
+                        if changed: await notify_access_change(app.bot,row.chat_id,"no_permission",reason)
+                        continue
                 if not row.enabled or row.access_state != "active" or (row.last_post_ts and now-row.last_post_ts<row.interval_minutes*60): continue
                 msg=quran.random_ayah_text()
                 if not msg: continue
@@ -495,12 +507,7 @@ async def scheduler_loop(app):
                 except Exception as exc:
                     print(f"[POST] error {row.chat_id}: {exc}")
                     err=str(exc).lower()
-                    access_errors=("chat not found","bot was kicked","bot is not a member",
-                                   "bot is not an administrator","need administrator rights",
-                                   "not enough rights","have no rights","can't send messages",
-                                   "cannot send messages","chat_write_forbidden",
-                                   "forbidden: bot was blocked","bot was blocked by the user")
-                    if any(marker in err for marker in access_errors):
+                    if any(marker in err for marker in ACCESS_ERROR_MARKERS):
                         reason="تعذر الإرسال: " + str(exc)[:240]
                         changed=db_set_access_state(con,row.chat_id,"no_permission",reason)
                         if changed: await notify_access_change(app.bot,row.chat_id,"no_permission",reason)
